@@ -51,7 +51,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y rpm libfuse2 curl
+          sudo apt-get install -y rpm libfuse2 curl librsvg2-bin
           python -m pip install --upgrade pip pyinstaller
           python -m pip install .
       - name: Build application
@@ -98,6 +98,11 @@ jobs:
           cp packaging/daryafter.desktop AppDir/daryafter.desktop
           cp packaging/daryafter.svg AppDir/daryafter.svg
           sed -i 's/^Exec=.*/Exec=AppRun/; s/^Icon=.*/Icon=daryafter/' AppDir/daryafter.desktop
+
+          # AppDir requires a root-level .DirIcon; generate a 256x256 PNG from the SVG.
+          rsvg-convert --width 256 --height 256 packaging/daryafter.svg > AppDir/daryafter.png
+          ln -s daryafter.png AppDir/.DirIcon
+
           curl -L --fail -o appimagetool \
             https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
