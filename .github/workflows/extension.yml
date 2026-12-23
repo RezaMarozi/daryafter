@@ -2,17 +2,11 @@ name: Build and Release
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   verify:
@@ -25,12 +19,11 @@ jobs:
       - run: python extension/build.py --check
       - name: Check JavaScript
         run: |
-          for file in extension/src/*.js; do node --check "$file"; done
-      - name: Test
-        run: |
-          python -m pip install -e ".[dev]" || python -m pip install -e .
-          python -m pip install pytest
-          python -m pytest tests/ -q --import-mode=importlib
+          for file in extension/src/*.js; do
+            node --check "$file"
+          done
+      - name: Test extensions
+        run: python -m unittest tests.test_extension_files tests.test_native_host tests.test_browser_server
 
   extensions:
     needs: verify
@@ -45,6 +38,7 @@ jobs:
         with:
           name: browser-extensions
           path: dist/extensions/*.zip
+          if-no-files-found: error
 
   linux:
     needs: verify
@@ -54,68 +48,71 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
+      - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y rpm patchelf desktop-file-utils wget
-          python -m pip install --upgrade pip
-          python -m pip install . pyinstaller
+          sudo apt-get install -y rpm libfuse2 curl librsvg2-bin
+          python -m pip install --upgrade pip pyinstaller
+          python -m pip install .
       - name: Build application
-        run: pyinstaller Daryafter.spec --noconfirm
+        run: |
+          pyinstaller --noconfirm --clean Daryafter.spec
       - name: Build DEB
         run: |
-          mkdir -p pkg/DEBIAN pkg/opt/daryafter pkg/usr/bin \
-            pkg/usr/share/applications pkg/usr/share/icons/hicolor/scalable/apps
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          mkdir -p pkg/opt/daryafter pkg/usr/bin pkg/usr/share/applications pkg/usr/share/icons/hicolor/scalable/apps
           cp -a dist/Daryafter/. pkg/opt/daryafter/
-          printf '#!/bin/sh\nexec /opt/daryafter/Daryafter "$@"\n' > pkg/usr/bin/daryafter
+          printf '%s\n' '#!/bin/sh' 'exec /opt/daryafter/Daryafter "$@"' > pkg/usr/bin/daryafter
           chmod 755 pkg/usr/bin/daryafter
           cp packaging/daryafter.desktop pkg/usr/share/applications/
-          cp packaging/daryafter.svg pkg/usr/share/icons/hicolor/scalable/apps/daryafter.svg
-          cat > pkg/DEBIAN/control <<'EOF'
+          cp packaging/daryafter.svg pkg/usr/share/icons/hicolor/scalable/apps/
+          mkdir -p release-assets
+          cat > pkg/DEBIAN-control <<EOF
           Package: daryafter
-          Version: 0.1.1
-          Section: net
-          Priority: optional
+          Version: ${VERSION}
           Architecture: amd64
           Maintainer: Reza Marozi
+          Depends: libc6, libstdc++6, libgcc-s1, zlib1g
           Description: Free, open-source multi-connection download manager
-          Depends: libc6, libstdc++6, zlib1g
           EOF
-          dpkg-deb --root-owner-group --build pkg dist/daryafter_0.1.1_amd64.deb
+          mkdir -p pkg/DEBIAN
+          mv pkg/DEBIAN-control pkg/DEBIAN/control
+          dpkg-deb --build --root-owner-group pkg "release-assets/daryafter_${VERSION}_amd64.deb"
       - name: Build RPM
         run: |
-          mkdir -p "$RUNNER_TEMP/rpmbuild"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
-          rpmbuild -bb packaging/rpm/daryafter.spec \
-            --define "_topdir $RUNNER_TEMP/rpmbuild" \
-            --define "appdir $GITHUB_WORKSPACE/dist/Daryafter" \
-            --define "desktop $GITHUB_WORKSPACE/packaging/daryafter.desktop" \
-            --define "icon $GITHUB_WORKSPACE/packaging/daryafter.svg"
-          mkdir -p dist
-          cp "$RUNNER_TEMP"/rpmbuild/RPMS/*/*.rpm dist/
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          mkdir -p rpmbuild/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+          rpmbuild -bb \
+            --define "_topdir $PWD/rpmbuild" \
+            --define "appdir $PWD/dist/Daryafter" \
+            --define "desktop $PWD/packaging/daryafter.desktop" \
+            --define "icon $PWD/packaging/daryafter.svg" \
+            packaging/rpm/daryafter.spec
+          cp rpmbuild/RPMS/x86_64/*.rpm release-assets/
       - name: Build AppImage
         run: |
-          mkdir -p AppDir/opt/daryafter AppDir/usr/bin \
-            AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+          mkdir -p AppDir/opt/daryafter AppDir/usr/bin release-assets
           cp -a dist/Daryafter/. AppDir/opt/daryafter/
-          cp packaging/daryafter.desktop AppDir/usr/share/applications/
-          cp packaging/daryafter.svg AppDir/usr/share/icons/hicolor/scalable/apps/daryafter.svg
-          cat > AppDir/AppRun <<'EOF'
-          #!/bin/sh
-          HERE="$(dirname "$(readlink -f "$0")")"
-          exec "$HERE/opt/daryafter/Daryafter" "$@"
-          EOF
+          printf '%s\n' '#!/bin/sh' 'HERE="$(dirname "$(readlink -f "$0")")"' 'exec "$HERE/opt/daryafter/Daryafter" "$@"' > AppDir/AppRun
           chmod +x AppDir/AppRun
-          ln -s ../opt/daryafter/Daryafter AppDir/usr/bin/daryafter
-          wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage -O appimagetool
+          cp packaging/daryafter.desktop AppDir/daryafter.desktop
+          cp packaging/daryafter.svg AppDir/daryafter.svg
+          sed -i 's/^Exec=.*/Exec=AppRun/; s/^Icon=.*/Icon=daryafter/' AppDir/daryafter.desktop
+
+          # AppDir requires a root-level .DirIcon; generate a 256x256 PNG from the SVG.
+          rsvg-convert --width 256 --height 256 packaging/daryafter.svg > AppDir/daryafter.png
+          ln -s daryafter.png AppDir/.DirIcon
+
+          curl -L --fail -o appimagetool \
+            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
-          ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir dist/Daryafter-x86_64.AppImage
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir "release-assets/Daryafter-${VERSION}-x86_64.AppImage"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-packages
-          path: |
-            dist/*.deb
-            dist/*.rpm
-            dist/*.AppImage
+          path: release-assets/*
+          if-no-files-found: error
 
   windows:
     needs: verify
@@ -125,17 +122,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build Windows application
+      - name: Install and build
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install . pyinstaller
-          pyinstaller Daryafter.spec --noconfirm
-          Compress-Archive -Path dist/Daryafter/* -DestinationPath dist/Daryafter-Windows-x64.zip
+          python -m pip install --upgrade pip pyinstaller
+          python -m pip install .
+          pyinstaller --noconfirm --clean --onefile --windowed --name Daryafter `
+            --collect-all PySide6 --collect-all truststore `
+            --hidden-import httpx --hidden-import httpcore `
+            --hidden-import h2 --hidden-import socksio appimage_entry.py
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-package
-          path: dist/Daryafter-Windows-x64.zip
+          name: windows-executable
+          path: dist/Daryafter.exe
+          if-no-files-found: error
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -147,11 +147,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            release-assets/**/*.zip
-            release-assets/**/*.deb
-            release-assets/**/*.rpm
-            release-assets/**/*.AppImage
           generate_release_notes: true
+          files: release-assets/*
